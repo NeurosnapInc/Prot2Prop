@@ -251,6 +251,14 @@ class MultiTaskAdapterModel(nn.Module):
 
   def forward(self, input_ids, attention_mask):
     shared_tokens = self.encode_shared_tokens(input_ids, attention_mask)
+    return self.predict_shared_tokens(shared_tokens, attention_mask)
+
+  def forward_from_tokens(self, token_repr, attention_mask):
+    """Train adapters/heads from cached outputs of a frozen, eval-mode encoder."""
+    shared_tokens = token_repr + self.adapter(token_repr)
+    return self.predict_shared_tokens(shared_tokens, attention_mask)
+
+  def predict_shared_tokens(self, shared_tokens, attention_mask):
     outputs = {}
     for task_name, head in self.heads.items():
       task_pooled = self.encode_task(shared_tokens, attention_mask, task_name)

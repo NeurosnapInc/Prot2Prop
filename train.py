@@ -152,174 +152,145 @@ def _compute_multitask_loss(outputs, raw_labels, normalized_labels, label_mask, 
   return torch.stack(task_losses).mean()
 
 
-print("Loading multitask tokenized cache")
-if not TRAIN_CACHE_PATH.exists():
-  raise FileNotFoundError(f"Missing multitask tokenized cache at {TRAIN_CACHE_PATH}. Run tokenize_data.py first.")
+def main():
+  print("Loading multitask tokenized cache")
+  if not TRAIN_CACHE_PATH.exists():
+    raise FileNotFoundError(f"Missing multitask tokenized cache at {TRAIN_CACHE_PATH}. Run tokenize_data.py first.")
 
-_set_training_seed(TRAINING_SEED)
-payload = torch.load(TRAIN_CACHE_PATH, map_location="cpu")
-task_order = payload["task_order"]
-task_metas = payload["task_metas"]
-train_split = payload["splits"]["train"]
-val_split = payload["splits"]["validation"]
-pad_token_id = payload["config"]["pad_token_id"]
-normalization = payload["normalization"]
-regression_means = normalization["train_mean"]
-regression_stds = normalization["train_std"]
+  _set_training_seed(TRAINING_SEED)
+  payload = torch.load(TRAIN_CACHE_PATH, map_location="cpu")
+  task_order = payload["task_order"]
+  task_metas = payload["task_metas"]
+  train_split = payload["splits"]["train"]
+  val_split = payload["splits"]["validation"]
+  pad_token_id = payload["config"]["pad_token_id"]
+  normalization = payload["normalization"]
+  regression_means = normalization["train_mean"]
+  regression_stds = normalization["train_std"]
 
-train_ds = MultiTaskSequenceDataset(train_split)
-val_ds = MultiTaskSequenceDataset(val_split)
-train_sample_weights, train_label_counts = _compute_sample_weights(train_split, task_order)
+  train_ds = MultiTaskSequenceDataset(train_split)
+  val_ds = MultiTaskSequenceDataset(val_split)
+  train_sample_weights, train_label_counts = _compute_sample_weights(train_split, task_order)
 
-print(f"Loaded multitask cache from {TRAIN_CACHE_PATH}")
-print(f"Sequences: train={len(train_ds)} val={len(val_ds)}")
-for task_idx, task_name in enumerate(task_order):
-  meta = task_metas[task_name]
-  train_count = train_label_counts[task_name]
-  val_count = int(val_split["label_mask"][:, task_idx].sum().item())
-  if meta["dtype"] == "float":
-    stats_msg = f" mean={regression_means[task_idx].item():.4f} std={regression_stds[task_idx].item():.4f}"
-  else:
-    stats_msg = ""
-  print(
-    f"Task={task_name} dtype={meta['dtype']} head={meta['head_type']} loss={meta['loss']} "
-    f"labels(train/val)={train_count}/{val_count}{stats_msg}"
+  print(f"Loaded multitask cache from {TRAIN_CACHE_PATH}")
+  print(f"Sequences: train={len(train_ds)} val={len(val_ds)}")
+  for task_idx, task_name in enumerate(task_order):
+    meta = task_metas[task_name]
+    train_count = train_label_counts[task_name]
+    val_count = int(val_split["label_mask"][:, task_idx].sum().item())
+    if meta["dtype"] == "float":
+      stats_msg = f" mean={regression_means[task_idx].item():.4f} std={regression_stds[task_idx].item():.4f}"
+    else:
+      stats_msg = ""
+    print(
+      f"Task={task_name} dtype={meta['dtype']} head={meta['head_type']} loss={meta['loss']} "
+      f"labels(train/val)={train_count}/{val_count}{stats_msg}"
+    )
+
+  base_model = T5EncoderModel.from_pretrained(MODEL_NAME).to(DEVICE)
+  if DEVICE.type == "cuda":
+    base_model.bfloat16()
+
+  train_loader = DataLoader(
+    train_ds,
+    batch_sampler=MultiTaskBatchSampler(
+      train_ds,
+      BATCH_SIZE,
+      shuffle=True,
+      seed=BATCH_SAMPLER_SEED,
+      sample_weights=train_sample_weights,
+      # Training can hit pathological long-sequence batches that are safe by example
+      # count but too large once padded for attention.
+      max_tokens_per_batch=TRAIN_MAX_TOKENS_PER_BATCH,
+    ),
+    collate_fn=lambda batch: collate_multitask_batch(batch, pad_token_id),
+    pin_memory=PIN_MEMORY,
+  )
+  val_loader = DataLoader(
+    val_ds,
+    batch_sampler=MultiTaskBatchSampler(
+      val_ds,
+      BATCH_SIZE,
+      shuffle=False,
+      seed=BATCH_SAMPLER_SEED,
+      # Validation batches are deterministic and token-capped because the longest few
+      # sequences can otherwise create pathological memory spikes.
+      max_tokens_per_batch=EVAL_MAX_TOKENS_PER_BATCH,
+    ),
+    collate_fn=lambda batch: collate_multitask_batch(batch, pad_token_id),
+    pin_memory=PIN_MEMORY,
   )
 
-base_model = T5EncoderModel.from_pretrained(MODEL_NAME).to(DEVICE)
-if DEVICE.type == "cuda":
-  base_model.bfloat16()
+  print("Initializing model")
+  task_output_dims = {}
+  criteria = {}
+  for task_idx, task_name in enumerate(task_order):
+    meta = task_metas[task_name]
+    train_mask = train_split["label_mask"][:, task_idx]
+    train_labels = train_split["raw_labels"][:, task_idx]
+    task_output_dims[task_name] = output_dim_from_meta(meta, train_labels, train_mask)
+    if meta["dtype"] != "float":
+      criteria[task_name] = _build_classification_loss(meta, train_labels, train_mask)
 
-train_loader = DataLoader(
-  train_ds,
-  batch_sampler=MultiTaskBatchSampler(
-    train_ds,
-    BATCH_SIZE,
-    shuffle=True,
-    seed=BATCH_SAMPLER_SEED,
-    sample_weights=train_sample_weights,
-    # Training can hit pathological long-sequence batches that are safe by example
-    # count but too large once padded for attention.
-    max_tokens_per_batch=TRAIN_MAX_TOKENS_PER_BATCH,
-  ),
-  collate_fn=lambda batch: collate_multitask_batch(batch, pad_token_id),
-  pin_memory=PIN_MEMORY,
-)
-val_loader = DataLoader(
-  val_ds,
-  batch_sampler=MultiTaskBatchSampler(
-    val_ds,
-    BATCH_SIZE,
-    shuffle=False,
-    seed=BATCH_SAMPLER_SEED,
-    # Validation batches are deterministic and token-capped because the longest few
-    # sequences can otherwise create pathological memory spikes.
-    max_tokens_per_batch=EVAL_MAX_TOKENS_PER_BATCH,
-  ),
-  collate_fn=lambda batch: collate_multitask_batch(batch, pad_token_id),
-  pin_memory=PIN_MEMORY,
-)
+  embed_dim = base_model.config.d_model
+  model = MultiTaskAdapterModel(
+    base_model,
+    task_order,
+    task_output_dims,
+    embed_dim=embed_dim,
+    task_metas=task_metas,
+    adapter_dim=ADAPTER_DIM,
+    task_adapter_dim=TASK_ADAPTER_DIM,
+    dropout=DROPOUT,
+    classification_head_hidden=CLASSIFICATION_HEAD_HIDDEN,
+    regression_head_hidden=REGRESSION_HEAD_HIDDEN,
+  ).to(DEVICE)
 
-print("Initializing model")
-task_output_dims = {}
-criteria = {}
-for task_idx, task_name in enumerate(task_order):
-  meta = task_metas[task_name]
-  train_mask = train_split["label_mask"][:, task_idx]
-  train_labels = train_split["raw_labels"][:, task_idx]
-  task_output_dims[task_name] = output_dim_from_meta(meta, train_labels, train_mask)
-  if meta["dtype"] != "float":
-    criteria[task_name] = _build_classification_loss(meta, train_labels, train_mask)
+  if COMPILE_MODEL and hasattr(torch, "compile"):
+    print("Compiling model")
+    try:
+      model = torch.compile(model)
+    except Exception as exc:
+      print(f"torch.compile unavailable, continuing without compile: {exc}")
 
-embed_dim = base_model.config.d_model
-model = MultiTaskAdapterModel(
-  base_model,
-  task_order,
-  task_output_dims,
-  embed_dim=embed_dim,
-  task_metas=task_metas,
-  adapter_dim=ADAPTER_DIM,
-  task_adapter_dim=TASK_ADAPTER_DIM,
-  dropout=DROPOUT,
-  classification_head_hidden=CLASSIFICATION_HEAD_HIDDEN,
-  regression_head_hidden=REGRESSION_HEAD_HIDDEN,
-).to(DEVICE)
+  model_ref = unwrap_model(model)
+  optimizer = torch.optim.AdamW(
+    [
+      {"params": model_ref.adapter.parameters()},
+      {"params": model_ref.task_adapters.parameters()},
+      {"params": model_ref.pool.parameters()},
+      {"params": model_ref.heads.parameters()},
+    ],
+    lr=LR,
+    weight_decay=WEIGHT_DECAY,
+    fused=USE_FUSED_ADAMW,
+  )
+  # Clip only the trainable modules. The encoder is frozen, so gradients there should
+  # stay empty; clipping the shared adapter, task adapters, pool, and heads keeps
+  # unstable task batches in check without touching the frozen backbone.
+  trainable_params = (
+    list(model_ref.adapter.parameters())
+    + list(model_ref.task_adapters.parameters())
+    + list(model_ref.pool.parameters())
+    + list(model_ref.heads.parameters())
+  )
 
-if COMPILE_MODEL and hasattr(torch, "compile"):
-  print("Compiling model")
-  try:
-    model = torch.compile(model)
-  except Exception as exc:
-    print(f"torch.compile unavailable, continuing without compile: {exc}")
+  num_training_steps = len(train_loader) * EPOCHS
+  num_warmup_steps = int(WARMUP_RATIO * num_training_steps)
+  scheduler = get_linear_schedule_with_warmup(optimizer, num_warmup_steps, num_training_steps)
 
-model_ref = unwrap_model(model)
-optimizer = torch.optim.AdamW(
-  [
-    {"params": model_ref.adapter.parameters()},
-    {"params": model_ref.task_adapters.parameters()},
-    {"params": model_ref.pool.parameters()},
-    {"params": model_ref.heads.parameters()},
-  ],
-  lr=LR,
-  weight_decay=WEIGHT_DECAY,
-  fused=USE_FUSED_ADAMW,
-)
-# Clip only the trainable modules. The encoder is frozen, so gradients there should
-# stay empty; clipping the shared adapter, task adapters, pool, and heads keeps
-# unstable task batches in check without touching the frozen backbone.
-trainable_params = (
-  list(model_ref.adapter.parameters())
-  + list(model_ref.task_adapters.parameters())
-  + list(model_ref.pool.parameters())
-  + list(model_ref.heads.parameters())
-)
+  best_metric = -float("inf")
+  stale = 0
+  best_state = None
 
-num_training_steps = len(train_loader) * EPOCHS
-num_warmup_steps = int(WARMUP_RATIO * num_training_steps)
-scheduler = get_linear_schedule_with_warmup(optimizer, num_warmup_steps, num_training_steps)
+  regression_means_device = regression_means.to(DEVICE)
+  regression_stds_device = regression_stds.to(DEVICE)
 
-best_metric = -float("inf")
-stale = 0
-best_state = None
+  for epoch in range(EPOCHS):
+    model.train()
+    total_loss = 0.0
 
-regression_means_device = regression_means.to(DEVICE)
-regression_stds_device = regression_stds.to(DEVICE)
-
-for epoch in range(EPOCHS):
-  model.train()
-  total_loss = 0.0
-
-  for input_ids, attn_mask, raw_labels, normalized_labels, label_mask in tqdm(train_loader, desc=f"Epoch {epoch + 1}/{EPOCHS}"):
-    input_ids = input_ids.to(DEVICE, non_blocking=PIN_MEMORY)
-    attn_mask = attn_mask.to(DEVICE, non_blocking=PIN_MEMORY)
-    raw_labels = raw_labels.to(DEVICE, non_blocking=PIN_MEMORY)
-    normalized_labels = normalized_labels.to(DEVICE, non_blocking=PIN_MEMORY)
-    label_mask = label_mask.to(DEVICE, non_blocking=PIN_MEMORY)
-
-    with torch.amp.autocast("cuda", dtype=torch.bfloat16, enabled=AMP_ENABLED):
-      outputs = model(input_ids, attn_mask)
-      loss = _compute_multitask_loss(outputs, raw_labels, normalized_labels, label_mask, task_order, task_metas, criteria)
-
-    optimizer.zero_grad(set_to_none=True)
-    loss.backward()
-    torch.nn.utils.clip_grad_norm_(trainable_params, 1.0)
-    optimizer.step()
-    scheduler.step()
-    total_loss += loss.item()
-
-  model.eval()
-  val_predictions = {
-    task_name: {
-      "preds": [],
-      "labels": [],
-      "scores": [],
-      "normalized_preds": [],
-      "normalized_labels": [],
-    }
-    for task_name in task_order
-  }
-  with torch.no_grad():
-    for input_ids, attn_mask, raw_labels, normalized_labels, label_mask in val_loader:
+    for input_ids, attn_mask, raw_labels, normalized_labels, label_mask in tqdm(train_loader, desc=f"Epoch {epoch + 1}/{EPOCHS}"):
       input_ids = input_ids.to(DEVICE, non_blocking=PIN_MEMORY)
       attn_mask = attn_mask.to(DEVICE, non_blocking=PIN_MEMORY)
       raw_labels = raw_labels.to(DEVICE, non_blocking=PIN_MEMORY)
@@ -328,138 +299,172 @@ for epoch in range(EPOCHS):
 
       with torch.amp.autocast("cuda", dtype=torch.bfloat16, enabled=AMP_ENABLED):
         outputs = model(input_ids, attn_mask)
+        loss = _compute_multitask_loss(outputs, raw_labels, normalized_labels, label_mask, task_order, task_metas, criteria)
 
-      for task_idx, task_name in enumerate(task_order):
-        mask = label_mask[:, task_idx]
-        if not mask.any():
-          continue
+      optimizer.zero_grad(set_to_none=True)
+      loss.backward()
+      torch.nn.utils.clip_grad_norm_(trainable_params, 1.0)
+      optimizer.step()
+      scheduler.step()
+      total_loss += loss.item()
 
-        meta = task_metas[task_name]
-        if meta["dtype"] == "float":
-          preds_norm = outputs[task_name][mask].squeeze(-1).float()
-          labels_norm = normalized_labels[mask, task_idx].float()
-          preds = preds_norm * regression_stds_device[task_idx] + regression_means_device[task_idx]
-          labels = raw_labels[mask, task_idx].float()
-          val_predictions[task_name]["preds"].extend(preds.cpu().numpy().tolist())
-          val_predictions[task_name]["labels"].extend(labels.cpu().numpy().tolist())
-          val_predictions[task_name]["normalized_preds"].extend(preds_norm.cpu().numpy().tolist())
-          val_predictions[task_name]["normalized_labels"].extend(labels_norm.cpu().numpy().tolist())
-        else:
-          logits = outputs[task_name][mask].float()
-          probs = torch.softmax(logits, dim=1)
-          preds = probs.argmax(dim=1)
-          labels = raw_labels[mask, task_idx].long()
-          val_predictions[task_name]["preds"].extend(preds.cpu().numpy().tolist())
-          val_predictions[task_name]["labels"].extend(labels.cpu().numpy().tolist())
-          if meta["dtype"] == "bool":
-            val_predictions[task_name]["scores"].extend(probs[:, 1].cpu().numpy().tolist())
-
-  task_reports = {}
-  aggregate_score = 0.0
-  scored_tasks = 0
-  for task_name, values in val_predictions.items():
-    if not values["labels"]:
-      continue
-
-    metric_name, metric_value, report = _metric_from_preds(values["labels"], values["preds"], task_metas[task_name]["dtype"])
-    if task_metas[task_name]["dtype"] == "float":
-      # Early stopping uses normalized MAE for regression so a task with larger raw
-      # units does not dominate checkpoint selection purely because of its scale.
-      normalized_mae = mean_absolute_error(values["normalized_labels"], values["normalized_preds"])
-      selection_metric = -normalized_mae
-      report["normalized_mae"] = normalized_mae
-    else:
-      selection_metric = metric_value
-
-    task_reports[task_name] = {
-      "metric_name": metric_name,
-      "metric_value": metric_value,
-      "selection_metric": selection_metric,
-      "report": report,
+    model.eval()
+    val_predictions = {
+      task_name: {
+        "preds": [],
+        "labels": [],
+        "scores": [],
+        "normalized_preds": [],
+        "normalized_labels": [],
+      }
+      for task_name in task_order
     }
-    aggregate_score += selection_metric
-    scored_tasks += 1
+    with torch.no_grad():
+      for input_ids, attn_mask, raw_labels, normalized_labels, label_mask in val_loader:
+        input_ids = input_ids.to(DEVICE, non_blocking=PIN_MEMORY)
+        attn_mask = attn_mask.to(DEVICE, non_blocking=PIN_MEMORY)
+        raw_labels = raw_labels.to(DEVICE, non_blocking=PIN_MEMORY)
+        normalized_labels = normalized_labels.to(DEVICE, non_blocking=PIN_MEMORY)
+        label_mask = label_mask.to(DEVICE, non_blocking=PIN_MEMORY)
 
-  aggregate_score /= max(1, scored_tasks)
-  summary_parts = []
-  for task_name in sorted(task_reports):
-    report = task_reports[task_name]["report"]
-    if task_metas[task_name]["dtype"] in ("bool", "int"):
-      summary_parts.append(
-        f"{task_name}:ACC={report['acc']:.4f} F1={report['f1']:.4f}"
-      )
+        with torch.amp.autocast("cuda", dtype=torch.bfloat16, enabled=AMP_ENABLED):
+          outputs = model(input_ids, attn_mask)
+
+        for task_idx, task_name in enumerate(task_order):
+          mask = label_mask[:, task_idx]
+          if not mask.any():
+            continue
+
+          meta = task_metas[task_name]
+          if meta["dtype"] == "float":
+            preds_norm = outputs[task_name][mask].squeeze(-1).float()
+            labels_norm = normalized_labels[mask, task_idx].float()
+            preds = preds_norm * regression_stds_device[task_idx] + regression_means_device[task_idx]
+            labels = raw_labels[mask, task_idx].float()
+            val_predictions[task_name]["preds"].extend(preds.cpu().numpy().tolist())
+            val_predictions[task_name]["labels"].extend(labels.cpu().numpy().tolist())
+            val_predictions[task_name]["normalized_preds"].extend(preds_norm.cpu().numpy().tolist())
+            val_predictions[task_name]["normalized_labels"].extend(labels_norm.cpu().numpy().tolist())
+          else:
+            logits = outputs[task_name][mask].float()
+            probs = torch.softmax(logits, dim=1)
+            preds = probs.argmax(dim=1)
+            labels = raw_labels[mask, task_idx].long()
+            val_predictions[task_name]["preds"].extend(preds.cpu().numpy().tolist())
+            val_predictions[task_name]["labels"].extend(labels.cpu().numpy().tolist())
+            if meta["dtype"] == "bool":
+              val_predictions[task_name]["scores"].extend(probs[:, 1].cpu().numpy().tolist())
+
+    task_reports = {}
+    aggregate_score = 0.0
+    scored_tasks = 0
+    for task_name, values in val_predictions.items():
+      if not values["labels"]:
+        continue
+
+      metric_name, metric_value, report = _metric_from_preds(values["labels"], values["preds"], task_metas[task_name]["dtype"])
+      if task_metas[task_name]["dtype"] == "float":
+        # Early stopping uses normalized MAE for regression so a task with larger raw
+        # units does not dominate checkpoint selection purely because of its scale.
+        normalized_mae = mean_absolute_error(values["normalized_labels"], values["normalized_preds"])
+        selection_metric = -normalized_mae
+        report["normalized_mae"] = normalized_mae
+      else:
+        selection_metric = metric_value
+
+      task_reports[task_name] = {
+        "metric_name": metric_name,
+        "metric_value": metric_value,
+        "selection_metric": selection_metric,
+        "report": report,
+      }
+      aggregate_score += selection_metric
+      scored_tasks += 1
+
+    aggregate_score /= max(1, scored_tasks)
+    summary_parts = []
+    for task_name in sorted(task_reports):
+      report = task_reports[task_name]["report"]
+      if task_metas[task_name]["dtype"] in ("bool", "int"):
+        summary_parts.append(
+          f"{task_name}:ACC={report['acc']:.4f} F1={report['f1']:.4f}"
+        )
+      else:
+        summary_parts.append(
+          f"{task_name}:MAE={report['mae']:.4f} RMSE={report['rmse']:.4f}"
+        )
+    print(f"Train Loss: {total_loss / len(train_loader):.4f} | Val " + " ".join(summary_parts))
+
+    if aggregate_score > best_metric:
+      best_metric = aggregate_score
+      stale = 0
+      model_ref = unwrap_model(model)
+      # Keep an in-memory copy of the best adapter/pool/head state rather than relying
+      # on the last epoch. Later epochs often help some tasks while hurting others.
+      best_state = {
+        "adapter": {k: v.cpu() for k, v in model_ref.adapter.state_dict().items()},
+        # Save task adapters separately from the shared adapter so validate.py can
+        # reconstruct either the new architecture or older checkpoints explicitly.
+        "task_adapters": {task_name: {k: v.cpu() for k, v in adapter.state_dict().items()} for task_name, adapter in model_ref.task_adapters.items()},
+        "pool": {k: v.cpu() for k, v in model_ref.pool.state_dict().items()},
+        "heads": {task_name: {k: v.cpu() for k, v in head.state_dict().items()} for task_name, head in model_ref.heads.items()},
+        "aggregate_score": aggregate_score,
+        "task_reports": task_reports,
+        "validation_predictions": val_predictions,
+      }
     else:
-      summary_parts.append(
-        f"{task_name}:MAE={report['mae']:.4f} RMSE={report['rmse']:.4f}"
-      )
-  print(f"Train Loss: {total_loss / len(train_loader):.4f} | Val " + " ".join(summary_parts))
+      stale += 1
+      if stale >= PATIENCE:
+        print("Early stopping.")
+        break
 
-  if aggregate_score > best_metric:
-    best_metric = aggregate_score
-    stale = 0
+  if best_state is not None:
     model_ref = unwrap_model(model)
-    # Keep an in-memory copy of the best adapter/pool/head state rather than relying
-    # on the last epoch. Later epochs often help some tasks while hurting others.
-    best_state = {
-      "adapter": {k: v.cpu() for k, v in model_ref.adapter.state_dict().items()},
-      # Save task adapters separately from the shared adapter so validate.py can
-      # reconstruct either the new architecture or older checkpoints explicitly.
-      "task_adapters": {task_name: {k: v.cpu() for k, v in adapter.state_dict().items()} for task_name, adapter in model_ref.task_adapters.items()},
-      "pool": {k: v.cpu() for k, v in model_ref.pool.state_dict().items()},
-      "heads": {task_name: {k: v.cpu() for k, v in head.state_dict().items()} for task_name, head in model_ref.heads.items()},
-      "aggregate_score": aggregate_score,
-      "task_reports": task_reports,
-      "validation_predictions": val_predictions,
-    }
+    model_ref.adapter.load_state_dict(best_state["adapter"])
+    for task_name, state_dict in best_state["task_adapters"].items():
+      model_ref.task_adapters[task_name].load_state_dict(state_dict)
+    model_ref.pool.load_state_dict(best_state["pool"])
+    for task_name, state_dict in best_state["heads"].items():
+      model_ref.heads[task_name].load_state_dict(state_dict)
+    calibration = fit_posthoc_calibration(best_state["validation_predictions"], task_metas, calibration_split="validation")
   else:
-    stale += 1
-    if stale >= PATIENCE:
-      print("Early stopping.")
-      break
+    calibration = None
 
-if best_state is not None:
   model_ref = unwrap_model(model)
-  model_ref.adapter.load_state_dict(best_state["adapter"])
-  for task_name, state_dict in best_state["task_adapters"].items():
-    model_ref.task_adapters[task_name].load_state_dict(state_dict)
-  model_ref.pool.load_state_dict(best_state["pool"])
-  for task_name, state_dict in best_state["heads"].items():
-    model_ref.heads[task_name].load_state_dict(state_dict)
-  calibration = fit_posthoc_calibration(best_state["validation_predictions"], task_metas, calibration_split="validation")
-else:
-  calibration = None
-
-model_ref = unwrap_model(model)
-run_date = date.today().isoformat()
-out_path = f"./checkpoints/prostt5_multitask_adapter_best_{run_date}_seed_{TRAINING_SEED}.pt"
-torch.save(
-  {
-    "adapter_state_dict": model_ref.adapter.state_dict(),
-    "task_adapter_state_dicts": {task_name: adapter.state_dict() for task_name, adapter in model_ref.task_adapters.items()},
-    "pool_state_dict": model_ref.pool.state_dict(),
-    "head_state_dicts": {task_name: head.state_dict() for task_name, head in model_ref.heads.items()},
-    "config": {
-      "embed_dim": embed_dim,
-      "adapter_dim": ADAPTER_DIM,
-      "task_adapter_dim": TASK_ADAPTER_DIM,
-      "dropout": DROPOUT,
-      "attn_pool_hidden": ATTN_POOL_HIDDEN,
-      "classification_head_hidden": CLASSIFICATION_HEAD_HIDDEN,
-      "regression_head_hidden": REGRESSION_HEAD_HIDDEN,
-      "model_name": MODEL_NAME,
-      "tokenized_data_path": str(TRAIN_CACHE_PATH),
-      "task_names": task_order,
-      "task_metas": task_metas,
-      "task_output_dims": task_output_dims,
-      "regression_mean": regression_means,
-      "regression_std": regression_stds,
-      "calibration": calibration,
-      "training_seed": TRAINING_SEED,
-      "run_date": run_date,
-      "best_aggregate_score": best_state["aggregate_score"] if best_state else None,
-      "best_task_reports": best_state["task_reports"] if best_state else None,
+  run_date = date.today().isoformat()
+  out_path = f"./checkpoints/prostt5_multitask_adapter_best_{run_date}_seed_{TRAINING_SEED}.pt"
+  torch.save(
+    {
+      "adapter_state_dict": model_ref.adapter.state_dict(),
+      "task_adapter_state_dicts": {task_name: adapter.state_dict() for task_name, adapter in model_ref.task_adapters.items()},
+      "pool_state_dict": model_ref.pool.state_dict(),
+      "head_state_dicts": {task_name: head.state_dict() for task_name, head in model_ref.heads.items()},
+      "config": {
+        "embed_dim": embed_dim,
+        "adapter_dim": ADAPTER_DIM,
+        "task_adapter_dim": TASK_ADAPTER_DIM,
+        "dropout": DROPOUT,
+        "attn_pool_hidden": ATTN_POOL_HIDDEN,
+        "classification_head_hidden": CLASSIFICATION_HEAD_HIDDEN,
+        "regression_head_hidden": REGRESSION_HEAD_HIDDEN,
+        "model_name": MODEL_NAME,
+        "tokenized_data_path": str(TRAIN_CACHE_PATH),
+        "task_names": task_order,
+        "task_metas": task_metas,
+        "task_output_dims": task_output_dims,
+        "regression_mean": regression_means,
+        "regression_std": regression_stds,
+        "calibration": calibration,
+        "training_seed": TRAINING_SEED,
+        "run_date": run_date,
+        "best_aggregate_score": best_state["aggregate_score"] if best_state else None,
+        "best_task_reports": best_state["task_reports"] if best_state else None,
+      },
     },
-  },
-  out_path,
-)
-print(f"Saved best shared adapter+heads -> {out_path}")
+    out_path,
+  )
+  print(f"Saved best shared adapter+heads -> {out_path}")
+
+
+if __name__ == "__main__":
+  main()
